@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Light curve simulator</title>
+<meta name="claude:search" content="Interactive microlensing light curve simulator. Change the lens, source and noise settings and compare a planet with a binary source side by side, each with its best single-lens fit and residuals. Plain page with sliders and four zoomable charts.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="vendor/uPlot.min.css">
+<style>
+:root{color-scheme:light}
+*{box-sizing:border-box;min-width:0}
+body{margin:0 auto;padding:12px 16px;max-width:1500px;background:#fff;color:#111;font:15px/1.4 system-ui,sans-serif}
+h1{font-size:20px;margin:0 0 8px}h2{font-size:17px;margin:0}
+.controls{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:2px 24px}
+label{display:grid;grid-template-columns:8.5em 1fr 5.6em;gap:8px;align-items:center;min-height:34px}
+label select{grid-column:2/4}
+input,select,button{font:inherit}input[type=number]{width:100%}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-top:12px}
+@media(max-width:800px){.pair{grid-template-columns:minmax(0,1fr)}}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}button{min-height:34px}
+p{margin:6px 0}.result{min-height:2.8em}.u-legend{font-size:13px}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<h1>Planet or binary source?</h1>
+<div class="controls" id="shared"></div>
+<div class="bar">
+  <button id="random">Random pilot event</button>
+  <button id="newnoise">New noise</button>
+  <button id="reset">Reset settings</button>
+</div>
+<p id="status" role="status">Loading the lensing engine…</p>
+<div class="pair" id="pair"></div>
+<p>Drag across a chart to zoom, double-click to zoom out. Flux is in units of the unlensed total. Residuals are data minus the best single-lens fit, in error bars. Δχ² compares that fit with the true model.</p>
+<script src="vendor/uPlot.iife.min.js"></script>
+<script src="physics.js"></script>
+<script src="engine.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const DEGREE = Math.PI / 180;
+const slider = (id, label, value, min, max, log) => ({ id, label, value, min, max, log });
+const choice = (id, label, value, options) => ({ id, label, value, options });
+const SHARED = [
+  slider("tE", "Timescale (days)", 20, 1, 200, true),
+  slider("u0", "Impact u₀", 0.3, 0, 2),
+  slider("t0", "Peak time (day)", 0, -35, 35),
+  slider("rho", "Source size ρ", 0.001, 0.0001, 0.1, true),
+  slider("share", "Source flux share", 1, 0.02, 1),
+  slider("cadence", "Cadence (min)", 12.1, 5, 1440, true),
+  choice("errors", "Error bars", "fixed", { fixed: "Set precision", roman: "Roman, by magnitude", crowded: "Roman, 2.7× photon noise" }),
+  slider("precision", "Precision (%)", 1.4, 0.2, 10, true),
+  slider("magnitude", "Source magnitude", 21, 15, 26),
+  choice("noise", "Noise", "gaussian", { gaussian: "Gaussian", drift: "Gaussian + slow drift", none: "None" }),
+  slider("seed", "Noise seed", 1, 1, 9999),
+];
+const SIDES = {
+  planet: { title: "Planet", color: "#c2410c", controls: [
+    slider("s", "Separation s", 1.4, 0.1, 10, true),
+    slider("q", "Mass ratio q", 0.001, 0.00001, 1, true),
+    slider("alpha", "Angle α (°)", 158, 0, 360),
+  ] },
+  source: { title: "Binary source", color: "#1d4ed8", controls: [
+    slider("fluxRatio", "Flux ratio", 0.004, 0.001, 1, true),
+    slider("separation", "Separation (θE)", 0.7, 0.01, 10, true),
+    slider("angle", "Angle (°)", 333, 0, 360),
+  ] },
+};
+const CONTROLS = [...SHARED, ...SIDES.planet.controls, ...SIDES.source.controls];
+const DEFAULTS = Object.fromEntries(CONTROLS.map(c => [c.id, c.value]));
+let values = { ...DEFAULTS }, engine, timer;
+
+const controlHTML = c => c.options
+  ? `<label id="row-${c.id}">${c.label}<select id="${c.id}">${Object.entries(c.options).map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}</select></label>`
+  : `<label id="row-${c.id}">${c.label}<input type="range" id="${c.id}-range" aria-label="${c.label}" min="0" max="1000" step="1"><input type="number" id="${c.id}" aria-label="${c.label}, value" min="${c.min}" max="${c.max}" step="any"></label>`;
+$("shared").innerHTML = SHARED.map(controlHTML).join("");
+$("pair").innerHTML = Object.entries(SIDES).map(([k, v]) => `<section><h2>${v.title}</h2>
+  <div class="controls">${v.controls.map(controlHTML).join("")}</div>
+  <p class="result" id="${k}-result"></p>
+  <div class="bar"><button id="${k}-anomaly">Zoom to anomaly</button><button id="${k}-full">Full season</button><button id="${k}-copy">Copy data as CSV</button></div>
+  <div id="${k}-flux"></div><div id="${k}-residual"></div></section>`).join("");
+
+const toSlider = (c, v) => 1000 * (c.log ? Math.log(v / c.min) / Math.log(c.max / c.min) : (v - c.min) / (c.max - c.min));
+const fromSlider = (c, x) => c.log ? c.min * (c.max / c.min) ** (x / 1000) : c.min + (c.max - c.min) * x / 1000;
+const tidy = (c, v) => c.id === "seed" ? Math.round(v) : Number(v.toPrecision(3));
+
+function show() {
+  for (const c of CONTROLS) {
+    $(c.id).value = values[c.id];
+    if (!c.options) $(`${c.id}-range`).value = toSlider(c, values[c.id]);
+  }
+  $("row-precision").hidden = values.errors !== "fixed";
+  $("row-magnitude").hidden = values.errors === "fixed";
+}
+function change(update) {
+  values = { ...values, ...update };
+  show();
+  clearTimeout(timer);
+  timer = setTimeout(run, 120);
+}
+for (const c of CONTROLS) {
+  if (c.options) { $(c.id).addEventListener("change", e => change({ [c.id]: e.target.value })); continue; }
+  $(`${c.id}-range`).addEventListener("input", e => change({ [c.id]: tidy(c, fromSlider(c, +e.target.value)) }));
+  $(c.id).addEventListener("change", e => {
+    const v = e.target.value === "" ? values[c.id] : +e.target.value;
+    change({ [c.id]: Math.min(c.max, Math.max(c.min, c.id === "seed" ? Math.round(v) : v)) });
+  });
+}
+
+const charts = {};
+function chart(id, side, height, series, hooks) {
+  const plot = new uPlot({
+    width: $(id).clientWidth, height, series: [{ label: "Day", value: (u, v) => v?.toFixed(3) ?? "" }, ...series],
+    scales: { x: { time: false } }, axes: [{}, { size: 60 }],
+    hooks: { setScale: [(u, key) => {
+      if (key !== "x") return;
+      const { min, max } = u.scales.x;
+      for (const other of charts[side] ?? []) {
+        if (other !== u && (other.scales.x.min !== min || other.scales.x.max !== max)) other.setScale("x", { min, max });
+      }
+    }], ...hooks },
+    cursor: { sync: { key: side } },
+  }, [[]], $(id));
+  new ResizeObserver(() => plot.setSize({ width: $(id).clientWidth, height })).observe($(id));
+  return plot;
+}
+const points = { stroke: "#888", paths: () => null, points: { show: true, size: 3, fill: "#888" } };
+const number = digits => (u, v) => v?.toFixed(digits) ?? "";
+for (const [k, side] of Object.entries(SIDES)) {
+  const errorBars = u => {
+    const [first, last] = u.series[0].idxs, { error } = results[k] ?? {};
+    if (!error || last - first > u.bbox.width / devicePixelRatio / 4) return;
+    u.ctx.save(); u.ctx.strokeStyle = "#aaa"; u.ctx.beginPath();
+    for (let i = first; i <= last; i++) {
+      const x = u.valToPos(u.data[0][i], "x", true), y = u.data[1][i];
+      u.ctx.moveTo(x, u.valToPos(y - error[i], "y", true)); u.ctx.lineTo(x, u.valToPos(y + error[i], "y", true));
+    }
+    u.ctx.stroke(); u.ctx.restore();
+  };
+  charts[k] = [
+    chart(`${k}-flux`, k, 300, [
+      { label: "Data", ...points, value: number(4) },
+      { label: "Single-lens fit", stroke: "#111", dash: [6, 4], width: 1.5, points: { show: false }, value: number(4) },
+      { label: side.title, stroke: side.color, width: 2, points: { show: false }, value: number(4) },
+    ], { drawAxes: [errorBars] }),
+    chart(`${k}-residual`, k, 170, [
+      { label: "Residual", ...points, value: number(2) },
+      { label: `${side.title} − fit`, stroke: side.color, width: 2, points: { show: false }, value: number(2) },
+    ]),
+  ];
+  $(`${k}-anomaly`).addEventListener("click", () => {
+    const { time, signal } = results[k], size = signal.map(Math.abs), peak = Math.max(...size);
+    if (!(peak > 0)) return;
+    const strong = [...time.keys()].filter(i => size[i] > peak / 5);
+    const low = time[strong[0]], high = time[strong.at(-1)], pad = Math.max(0.2, 0.3 * (high - low));
+    charts[k][0].setScale("x", { min: low - pad, max: high + pad });
+  });
+  $(`${k}-full`).addEventListener("click", () => {
+    const { time } = results[k];
+    charts[k][0].setScale("x", { min: time[0], max: time.at(-1) });
+  });
+  $(`${k}-copy`).addEventListener("click", async e => {
+    const { time, flux, error, truth, fit } = results[k];
+    const rows = [...time].map((t, i) => [t, flux[i], error[i], truth[i], fit[i]].join(","));
+    const button = e.target;
+    try {
+      await navigator.clipboard.writeText(["day,flux,error,true_flux,single_lens_fit", ...rows].join("\n"));
+      button.textContent = `Copied ${rows.length} rows`;
+    } catch { button.textContent = "Copy was blocked"; }
+    setTimeout(() => (button.textContent = "Copy data as CSV"), 2000);
+  });
+}
+
+const results = {};
+let season = "";
+function run() {
+  if (!engine) return;
+  const v = values, time = Physics.season(v.cadence);
+  const lens = { t0: v.t0, u0: v.u0, tE: v.tE, rho: v.rho };
+  const errors = v.errors === "fixed" ? Physics.fixedPrecision(v.precision / 100) : Physics.roman(v.magnitude, v.share, v.errors === "crowded" ? 2.7 : 1);
+  const noise = Physics.drawNoise(v.noise, time, v.seed);
+  const magnification = {
+    planet: Physics.binaryLens(engine, time, { ...lens, s: v.s, q: v.q, alpha: v.alpha * DEGREE }),
+    source: Physics.binarySource(engine, time, { ...lens, fluxRatio: v.fluxRatio, separation: v.separation, angle: v.angle * DEGREE }),
+  };
+  const keepZoom = season === String(v.cadence);
+  season = String(v.cadence);
+  for (const k of Object.keys(SIDES)) {
+    const curve = Physics.observe(time, magnification[k], v.share, errors, noise);
+    const single = Physics.bestSingleLens(engine, curve, lens), fit = single.model;
+    const signal = curve.truth.map((f, i) => (f - fit[i]) / curve.error[i]);
+    results[k] = { ...curve, fit, signal };
+    const gain = single.chi2 - Physics.chi2(curve, curve.truth), { t0, u0, tE } = single.lens;
+    const name = k === "source" ? "Binary source" : v.q < 0.03 ? "Planet" : "Stellar companion (q ≥ 0.03)";
+    $(`${k}-result`).textContent = `${name}: Δχ² against the best single lens is ${gain.toLocaleString("en", { maximumFractionDigits: 0 })}, ${gain > 160 ? "above" : "below"} the detection cut of 160. That fit has t₀ ${t0.toFixed(2)}, u₀ ${u0.toPrecision(3)}, timescale ${tE.toPrecision(3)} days.`;
+    const residual = curve.flux.map((f, i) => (f - fit[i]) / curve.error[i]);
+    const x = { ...charts[k][0].scales.x };
+    charts[k][0].setData([time, curve.flux, fit, curve.truth], !keepZoom);
+    charts[k][1].setData([time, residual, signal], !keepZoom);
+    if (keepZoom) charts[k][0].setScale("x", { min: x.min, max: x.max });
+  }
+  $("status").textContent = "";
+}
+
+$("newnoise").addEventListener("click", () => change({ seed: (values.seed % 9999) + 1 }));
+$("reset").addEventListener("click", () => change(DEFAULTS));
+$("random").addEventListener("click", () => {
+  const between = (a, b) => Number((a + (b - a) * Math.random()).toPrecision(3));
+  const logBetween = (a, b) => Number((a * (b / a) ** Math.random()).toPrecision(3));
+  change({
+    tE: 20, rho: 0.001, share: 1, t0: 0, u0: between(0.01, 1), seed: Math.ceil(9999 * Math.random()),
+    s: logBetween(0.3, 3), q: logBetween(1e-5, 0.03), alpha: between(0, 360),
+    fluxRatio: logBetween(1e-3, 0.3), separation: logBetween(0.03, 3), angle: between(0, 360),
+  });
+});
+
+function start(saved) {
+  change(saved?.values ?? {});
+  createEngine().then(ready => { engine = ready; run(); })
+    .catch(error => { $("status").textContent = `The lensing engine did not start: ${error.message}`; });
+}
+const hot = window.claude?.hot;
+hot?.snapshot?.(() => ({ values }));
+hot?.ready ? hot.ready(start) : start(hot?.data);
+}
+</script>
+</body>
+</html>
