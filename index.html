@@ -198,7 +198,7 @@ function run() {
     const x = { ...charts[k][0].scales.x };
     charts[k][0].setData([time, curve.flux, fit, curve.truth], !keepZoom);
     charts[k][1].setData([time, residual, signal], !keepZoom);
-    if (keepZoom) charts[k][0].setScale("x", { min: x.min, max: x.max });
+    if (keepZoom) for (const plot of charts[k]) plot.setScale("x", { min: x.min, max: x.max });
   }
   $("status").textContent = "";
 }
